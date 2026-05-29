@@ -1,24 +1,18 @@
 """Audit comparator.
 
-Given an extracted input workbook (potentially many records per location across
-many sheets) and an extracted output (one record per location), produce an
-audit report covering:
+Given an extracted input workbook (potentially many records per location
+across many sheets) and an extracted output (one record per location),
+produce an audit report covering location-count parity, missing locations,
+per-field discrepancies (with fuzzy identity matching), output-only fields
+(possible fabrications), and an input-coverage summary.
 
-  * Location-count parity (input distinct locations vs. output rows)
-  * Locations in input missing from output (and vice versa)
-  * Field-level discrepancies per location (input value vs. output value),
-    using fuzzy matching on identity (name + address + building type) so
-    cosmetic differences don't cause false negatives.
-  * Locations in output with fields that are not present anywhere in the
-    input for that location (possible fabrications / mis-joins).
-  * Coverage summary: which input fields never made it into the output.
-
-The matcher uses rapidfuzz token_set_ratio on a composite identity string.
+Matching uses rapidfuzz token_set_ratio on a composite identity string.
 """
 
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -27,12 +21,44 @@ from rapidfuzz import fuzz
 from .extractor import (
     ExtractedWorkbook,
     Record,
+    _TIV_PLACEHOLDERS,
+    _address_group_key,
+    _group_has_numeric_tiv,
+    _norm_address,
     _norm_header,
     _norm_value,
+    _record_has_location_identity,
     group_records_by_location,
+    pick_building_source_sheets,
 )
 
-MATCH_THRESHOLD = 85  # token_set_ratio score for matching input <-> output
+MATCH_THRESHOLD = 85  # token_set_ratio threshold for input <-> output match
+
+# Fields unique per location; differing values are real conflicts.
+IDENTITY_FIELDS = {
+    "location name",
+    "street address",
+    "city",
+    "state",
+    "zip code",
+    "county",
+}
+
+# Numeric financial/area fields summed across multiple rows per property.
+SUM_NUMERIC_FIELDS = {
+    "building value",
+    "machinery eq",
+    "contents value",
+    "equipment value",
+    "stock",
+    "bi value",
+    "tiv",
+    "square footage",
+    "est replacement cost",
+}
+
+# All other fields are per-line-item attributes: distinct values are
+# collected for display, never flagged as conflicts.
 
 
 def _identity_string(rec_or_fields: Any) -> str:
@@ -44,32 +70,139 @@ def _identity_string(rec_or_fields: Any) -> str:
         f.get("location name") or f.get("structure name") or "",
         f.get("street address") or f.get("address") or "",
         f.get("city") or "",
-        f.get("building type") or "",
+        f.get("state") or "",
     ]
     return " | ".join(_norm_value(p) for p in parts if p)
 
 
-def _consolidate_input_location(records: list[Record]) -> dict[str, Any]:
-    """Merge multiple input records (across sheets) for one location.
+def _clean_value(v: Any) -> Any:
+    if isinstance(v, str):
+        return v.strip()
+    return v
 
-    For each normalized field, keeps the first non-null value but records
-    *all* observed values so we can detect intra-input contradictions.
+
+def _is_blank(v: Any) -> bool:
+    if v is None:
+        return True
+    if isinstance(v, str) and not v.strip():
+        return True
+    return False
+
+
+def _norm_zip(v: Any) -> str:
+    """Normalise a ZIP code to its 5-digit prefix."""
+    if v is None:
+        return ""
+    s = str(v).strip()
+    if "-" in s:
+        s = s.split("-", 1)[0]
+    digits = "".join(ch for ch in s if ch.isdigit())
+    return digits[:5]
+
+
+def _identity_equal(field_name: str, a: Any, b: Any) -> bool:
+    """Identity-field equality aware of address/zip formatting variations."""
+    if field_name in ("street address", "address"):
+        return _norm_address(a) == _norm_address(b)
+    if field_name == "zip code":
+        return _norm_zip(a) == _norm_zip(b)
+    return _norm_value(a) == _norm_value(b)
+
+
+def _to_number(v: Any) -> float | None:
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, (int, float)):
+        return float(v)
+    if isinstance(v, str):
+        s = v.strip().replace(",", "").replace("$", "")
+        try:
+            return float(s)
+        except ValueError:
+            return None
+    return None
+
+
+def _consolidate_location(records: list[Record]) -> dict[str, Any]:
+    """Merge records (across sheets, or across building rows) for one location.
+
+    Field semantics:
+      * IDENTITY_FIELDS: keep first non-null; differing later values become
+        conflicts.
+      * SUM_NUMERIC_FIELDS: summed across all rows.
+      * Other fields: distinct non-null values collected as a list (for
+        display only, never flagged as a conflict).
     """
     merged: dict[str, Any] = {}
     conflicts: dict[str, list[tuple[str, Any]]] = {}
     provenance: dict[str, list[tuple[str, str]]] = {}
+    sums: dict[str, float] = {}
+    sum_counts: dict[str, int] = {}
+    lists: dict[str, list[Any]] = {}
+    list_seen: dict[str, set[str]] = {}
+
     for rec in records:
         for k, v in rec.fields.items():
-            if v in (None, ""):
+            if _is_blank(v):
                 continue
+            v = _clean_value(v)
             provenance.setdefault(k, []).append((rec.source_sheet, rec.source_anchor))
-            if k not in merged:
-                merged[k] = v
-            elif _norm_value(merged[k]) != _norm_value(v):
-                conflicts.setdefault(k, [(rec.source_sheet, merged[k])]).append(
-                    (rec.source_sheet, v)
-                )
-    return {"fields": merged, "conflicts": conflicts, "provenance": provenance}
+
+            if k in SUM_NUMERIC_FIELDS:
+                num = _to_number(v)
+                if num is None:
+                    # SOV placeholders ('Included', 'incl above') mean
+                    # "already counted in the parent row".
+                    if _norm_value(v) in _TIV_PLACEHOLDERS:
+                        continue
+                    # Non-numeric free text: surface as a list item.
+                    seen = list_seen.setdefault(k, set())
+                    nv = _norm_value(v)
+                    if nv not in seen:
+                        seen.add(nv)
+                        lists.setdefault(k, []).append(v)
+                    continue
+                sums[k] = sums.get(k, 0.0) + num
+                sum_counts[k] = sum_counts.get(k, 0) + 1
+            elif k in IDENTITY_FIELDS:
+                if k not in merged:
+                    merged[k] = v
+                elif not _identity_equal(k, merged[k], v):
+                    bucket = conflicts.setdefault(
+                        k, [(rec.source_sheet, merged[k])]
+                    )
+                    # De-dupe: same value across rows shows once per source sheet.
+                    sig = (rec.source_sheet, _norm_value(v))
+                    if sig not in {(s, _norm_value(x)) for s, x in bucket}:
+                        bucket.append((rec.source_sheet, v))
+            else:
+                seen = list_seen.setdefault(k, set())
+                nv = _norm_value(v)
+                if nv not in seen:
+                    seen.add(nv)
+                    lists.setdefault(k, []).append(v)
+
+    for k, total in sums.items():
+        merged[k] = int(total) if total.is_integer() else total
+    for k, vals in lists.items():
+        # Numeric sum always wins over free-text in the same column,
+        # otherwise a stray 'Included' string would mask a real total.
+        if k in SUM_NUMERIC_FIELDS and k in sums:
+            continue
+        if len(vals) == 1:
+            merged[k] = vals[0]
+        else:
+            merged[k] = vals
+    return {
+        "fields": merged,
+        "conflicts": conflicts,
+        "provenance": provenance,
+        "sum_counts": sum_counts,
+    }
+
+
+# Backwards-compat alias (older code paths).
+_consolidate_input_location = _consolidate_location
 
 
 def _values_equal(a: Any, b: Any) -> bool:
@@ -77,13 +210,84 @@ def _values_equal(a: Any, b: Any) -> bool:
         return True
     if a is None or b is None:
         return False
-    # numeric tolerance
-    try:
-        fa, fb = float(a), float(b)
-        return abs(fa - fb) < 1e-6 or (fb != 0 and abs(fa - fb) / abs(fb) < 1e-4)
-    except (TypeError, ValueError):
-        pass
+    # Lists: compare as multisets of normalised values.
+    if isinstance(a, list) or isinstance(b, list):
+        la = a if isinstance(a, list) else [a]
+        lb = b if isinstance(b, list) else [b]
+        return sorted(_norm_value(x) for x in la) == sorted(
+            _norm_value(x) for x in lb
+        )
+    # Numeric tolerance: <1.0 absolute or <1% relative (rollups + FX noise).
+    na, nb = _to_number(a), _to_number(b)
+    if na is not None and nb is not None:
+        if abs(na - nb) < 1.0:
+            return True
+        if nb != 0 and abs(na - nb) / abs(nb) < 0.01:
+            return True
+        return False
     return _norm_value(a) == _norm_value(b)
+
+
+def _field_values_equal(field_name: str, a: Any, b: Any) -> bool:
+    """Field-aware diff: ZIP+4 vs 5-digit, address suffix variations, etc."""
+    if field_name in ("street address", "address"):
+        if not isinstance(a, list) and not isinstance(b, list):
+            return _norm_address(a) == _norm_address(b)
+    if field_name == "zip code":
+        if not isinstance(a, list) and not isinstance(b, list):
+            return _norm_zip(a) == _norm_zip(b)
+    if field_name == "year built":
+        ay = _project_years(a)
+        by = _project_years(b)
+        if ay is not None and by is not None:
+            return ay == by
+    if field_name == "number of stories":
+        ax = _project_first_int(a)
+        bx = _project_first_int(b)
+        if ax is not None and bx is not None:
+            return ax == bx
+    return _values_equal(a, b)
+
+
+_YEAR_RX = re.compile(r"(?:19|20)\d{2}")
+_FIRST_INT_RX = re.compile(r"\d+")
+
+
+def _project_years(v: Any) -> set[int] | None:
+    """Project to a set of 4-digit years. Handles '1958-89', '1950s',
+    '1965 w/ renovations through 1991' (=> {1965, 1991}).
+    """
+    items = v if isinstance(v, list) else [v]
+    years: set[int] = set()
+    for item in items:
+        if _is_blank(item):
+            continue
+        if isinstance(item, (int, float)) and not isinstance(item, bool):
+            n = int(item)
+            if 1800 <= n <= 2100:
+                years.add(n)
+                continue
+        for full in _YEAR_RX.findall(str(item)):
+            years.add(int(full))
+    return years if years else None
+
+
+def _project_first_int(v: Any) -> set[int] | None:
+    """Project a scalar / list of number-of-stories values to leading ints."""
+    items = v if isinstance(v, list) else [v]
+    out: set[int] = set()
+    for item in items:
+        if _is_blank(item):
+            continue
+        if isinstance(item, bool):
+            continue
+        if isinstance(item, (int, float)):
+            out.add(int(item))
+            continue
+        m = _FIRST_INT_RX.search(str(item))
+        if m:
+            out.add(int(m.group(0)))
+    return out if out else None
 
 
 @dataclass
@@ -97,9 +301,7 @@ class LocationAudit:
     missing_in_output: list[str] = field(default_factory=list)
     extra_in_output: list[str] = field(default_factory=list)
     input_conflicts: dict[str, list] = field(default_factory=dict)
-    # Full consolidated values for side-by-side rendering (not serialised to JSON
-    # by render_json's default dataclass walker -- these are dicts of native
-    # python values so they round-trip fine).
+    # Full consolidated values for side-by-side rendering.
     input_fields: dict[str, Any] = field(default_factory=dict)
     output_fields: dict[str, Any] = field(default_factory=dict)
     input_provenance: dict[str, list] = field(default_factory=dict)
@@ -108,6 +310,9 @@ class LocationAudit:
 @dataclass
 class AuditReport:
     input_location_count: int = 0
+    input_valid_tiv_count: int = 0
+    input_no_tiv_locations: list[str] = field(default_factory=list)
+    input_source_sheets: list[str] = field(default_factory=list)
     output_location_count: int = 0
     matched_count: int = 0
     unmatched_input: list[str] = field(default_factory=list)
@@ -116,111 +321,324 @@ class AuditReport:
     sheet_record_counts: dict[str, int] = field(default_factory=dict)
     input_fields_never_in_output: list[str] = field(default_factory=list)
     output_fields_never_in_input: list[str] = field(default_factory=list)
+    portfolio_totals: dict[str, dict[str, float]] = field(default_factory=dict)
+    # Per-location alternative input totals (e.g. machinery_eq + equipment_value)
+    # that line up with the output.
+    reconciliation_notes: list[dict[str, Any]] = field(default_factory=list)
+
+
+def _group_output_records(records: list[Record]) -> dict[str, list[Record]]:
+    """Group output rows by (city|street_address) when possible."""
+    groups: dict[str, list[Record]] = {}
+    for rec in records:
+        city = _norm_value(rec.get("city"))
+        addr = _address_group_key(rec.get("street address"))
+        name = _norm_value(rec.get("location name"))
+        if city and addr:
+            key = f"{city}|{addr}"
+        elif city:
+            key = city
+        elif name:
+            key = name
+        elif addr:
+            key = addr
+        else:
+            continue
+        groups.setdefault(key, []).append(rec)
+    return groups
+
+
+def _match_score(in_fields: dict[str, Any], out_fields: dict[str, Any]) -> float:
+    """Score (0..100) how strongly two consolidated locations are the same place.
+
+    Combines exact matches on city+state and zip with fuzzy address/name
+    similarity.
+    """
+    in_city = _norm_value(in_fields.get("city"))
+    out_city = _norm_value(out_fields.get("city"))
+    in_state = _norm_value(in_fields.get("state"))
+    out_state = _norm_value(out_fields.get("state"))
+    in_zip = _norm_value(in_fields.get("zip code"))[:5]
+    out_zip = _norm_value(out_fields.get("zip code"))[:5]
+    in_addr = _norm_address(
+        in_fields.get("street address") or in_fields.get("address")
+    )
+    out_addr = _norm_address(out_fields.get("street address"))
+    in_name = _norm_value(in_fields.get("location name"))
+    out_name = _norm_value(out_fields.get("location name"))
+
+    if in_addr and out_addr and in_addr == out_addr:
+        return 100.0
+    if in_zip and out_zip and in_zip == out_zip:
+        if in_addr and out_addr:
+            return max(95.0, float(fuzz.token_set_ratio(in_addr, out_addr)))
+        return 95.0
+    if in_city and out_city and in_city == out_city and in_state == out_state:
+        if in_addr and out_addr:
+            return max(90.0, float(fuzz.token_set_ratio(in_addr, out_addr)))
+        return 90.0
+    scores = [0.0]
+    if in_addr and out_addr:
+        scores.append(float(fuzz.token_set_ratio(in_addr, out_addr)))
+    if in_name and out_name:
+        scores.append(float(fuzz.token_set_ratio(in_name, out_name)))
+    if in_name and out_city:
+        scores.append(float(fuzz.token_set_ratio(in_name, out_city)))
+    if in_city and out_name:
+        scores.append(float(fuzz.token_set_ratio(in_city, out_name)))
+    return max(scores)
+
+
+def _row_match_score(
+    in_fields: dict[str, Any], out_fields: dict[str, Any]
+) -> float:
+    """Score per-building rows. Addresses anchor; occupancy and dollar
+    closeness disambiguate among multiple buildings at one site.
+    """
+    base = _match_score(in_fields, out_fields)
+    if base < MATCH_THRESHOLD:
+        return base
+    in_occ = _norm_value(in_fields.get("occupancy"))
+    out_occ = _norm_value(out_fields.get("occupancy"))
+    in_bv = _to_number(in_fields.get("building value"))
+    out_bv = _to_number(out_fields.get("building value"))
+    # Weighted blend (address, occupancy, dollar amount). Missing terms are
+    # dropped (and weight redistributed) so an input lacking, say, an
+    # `occupancy` column doesn't lose points purely for the missing column.
+    terms: list[tuple[float, float]] = [(0.5, base)]
+    if in_occ and out_occ:
+        terms.append((0.35, float(fuzz.token_set_ratio(in_occ, out_occ))))
+    if in_bv is not None and out_bv is not None:
+        denom = max(abs(in_bv), abs(out_bv), 1.0)
+        rel_diff = abs(in_bv - out_bv) / denom
+        terms.append((0.15, max(0.0, 100.0 - rel_diff * 100.0)))
+    total_w = sum(w for w, _ in terms)
+    return sum(w * s for w, s in terms) / total_w
 
 
 def compare(input_wb: ExtractedWorkbook, output_records: list[Record]) -> AuditReport:
     report = AuditReport(sheet_record_counts=dict(input_wb.sheet_record_counts))
 
-    # Group input by location identity
+    # Group + consolidate input.
     grouped = group_records_by_location(input_wb.records)
     consolidated: dict[str, dict[str, Any]] = {
-        k: _consolidate_input_location(v) for k, v in grouped.items()
+        k: _consolidate_location(v) for k, v in grouped.items()
     }
     report.input_location_count = len(consolidated)
+    # A real location should have at least one row with a numeric TIV (or
+    # equivalent financial total). Groups without are kept (they may be
+    # valid equipment-only or non-owned sites) but called out separately.
+    report.input_valid_tiv_count = sum(
+        1 for recs in grouped.values() if _group_has_numeric_tiv(recs)
+    )
+    report.input_no_tiv_locations = sorted(
+        _identity_string(consolidated[k]["fields"]) or k
+        for k, recs in grouped.items()
+        if not _group_has_numeric_tiv(recs)
+    )
 
-    # Build output index
-    output_by_key: dict[str, Record] = {}
-    for rec in output_records:
-        name = rec.get("location name")
-        if not name:
+    # Per-building (per-row) audit. The output is a flat per-building
+    # roster; the input typically has at least one parallel per-building
+    # sheet (SOV, per-site summary, generic 'Locations' tab). We auto-detect
+    # which sheet(s) carry the roster rather than hard-coding the name.
+    src_sheets = set(pick_building_source_sheets(input_wb.records))
+    report.input_source_sheets = sorted(src_sheets)
+    in_rows: list[dict[str, Any]] = []
+    for r in input_wb.records:
+        if r.source_sheet not in src_sheets:
             continue
-        output_by_key[_norm_value(name)] = rec
-    report.output_location_count = len(output_by_key)
+        if not _record_has_location_identity(r):
+            continue
+        in_rows.append(
+            {
+                "key": f"{r.source_sheet}!{r.source_anchor}",
+                "fields": dict(r.fields),
+                "provenance": {
+                    f: [f"{r.source_sheet}!{r.source_anchor}"] for f in r.fields
+                },
+            }
+        )
 
+    out_rows: list[dict[str, Any]] = []
+    for r in output_records:
+        if not _record_has_location_identity(r):
+            continue
+        out_rows.append(
+            {
+                "key": f"{r.source_sheet}!{r.source_anchor}",
+                "fields": dict(r.fields),
+            }
+        )
+
+    report.output_location_count = len(out_rows)
+
+    used_input_keys: set[str] = set()
     used_output_keys: set[str] = set()
     all_input_fields: set[str] = set()
     all_output_fields: set[str] = set()
 
-    for key, data in sorted(consolidated.items()):
-        in_fields = data["fields"]
-        all_input_fields.update(in_fields.keys())
-        identity = _identity_string(in_fields)
+    # Score every input/output row pair. Address must match (exact normalized,
+    # zip-match, or fuzzy >=85); occupancy similarity then disambiguates among
+    # multiple buildings at the same address. Building-value closeness is the
+    # final tiebreaker so e.g. two 'Warehouse' rows at the same site match by
+    # dollar amount.
+    scores: list[tuple[float, str, str]] = []
+    in_index = {e["key"]: e for e in in_rows}
+    out_index = {e["key"]: e for e in out_rows}
+    for ie in in_rows:
+        for oe in out_rows:
+            s = _row_match_score(ie["fields"], oe["fields"])
+            if s >= MATCH_THRESHOLD:
+                scores.append((s, ie["key"], oe["key"]))
+    scores.sort(key=lambda t: -t[0])
+    chosen_in_to_out: dict[str, tuple[str, float]] = {}
+    chosen_out_to_in: dict[str, str] = {}
+    for s, ik, ok in scores:
+        if ik in chosen_in_to_out or ok in chosen_out_to_in:
+            continue
+        chosen_in_to_out[ik] = (ok, s)
+        chosen_out_to_in[ok] = ik
+        used_input_keys.add(ik)
+        used_output_keys.add(ok)
+
+    # Emit one LocationAudit per OUTPUT row (the canonical per-building list).
+    for oe in out_rows:
+        out_fields = oe["fields"]
+        all_output_fields.update(out_fields.keys())
+        identity = _identity_string(out_fields) or oe["key"]
         audit = LocationAudit(
-            key=key,
+            key=oe["key"],
             identity=identity,
-            input_conflicts={k: v for k, v in data["conflicts"].items()},
-            input_fields=dict(in_fields),
-            input_provenance={k: list(v) for k, v in data["provenance"].items()},
+            output_fields=dict(out_fields),
         )
 
-        # Try direct key match
-        out_rec = output_by_key.get(key)
-        score = 100.0 if out_rec else 0.0
+        in_key = chosen_out_to_in.get(oe["key"])
+        if in_key is None:
+            report.unmatched_output.append(identity)
+            report.locations.append(audit)
+            continue
 
-        # Fuzzy fallback
-        if out_rec is None:
-            best_key, best_score = None, 0.0
-            for ok, orec in output_by_key.items():
-                if ok in used_output_keys:
-                    continue
-                s = fuzz.token_set_ratio(identity, _identity_string(orec))
-                if s > best_score:
-                    best_key, best_score = ok, s
-            if best_key and best_score >= MATCH_THRESHOLD:
-                out_rec = output_by_key[best_key]
-                score = best_score
-                key_for_used = best_key
-            else:
-                report.unmatched_input.append(identity or key)
-                report.locations.append(audit)
-                continue
-        else:
-            key_for_used = key
-
-        used_output_keys.add(key_for_used)
+        ie = in_index[in_key]
+        in_fields = ie["fields"]
+        all_input_fields.update(in_fields.keys())
         audit.matched = True
-        audit.output_identity = _identity_string(out_rec)
-        audit.match_score = score
-        audit.output_fields = dict(out_rec.fields)
+        audit.match_score = chosen_in_to_out[in_key][1]
+        audit.input_fields = dict(in_fields)
+        audit.input_provenance = {k: list(v) for k, v in ie["provenance"].items()}
+        audit.output_identity = _identity_string(in_fields) or in_key
         report.matched_count += 1
 
-        out_fields = out_rec.fields
-        all_output_fields.update(out_fields.keys())
-
-        # Compare every input field with output
-        for fld, in_val in in_fields.items():
-            if fld not in out_fields:
+        for fld in sorted(set(in_fields) | set(out_fields)):
+            in_val = in_fields.get(fld)
+            out_val = out_fields.get(fld)
+            if _is_blank(in_val) and _is_blank(out_val):
+                continue
+            if _is_blank(in_val):
+                audit.extra_in_output.append(fld)
+                continue
+            if _is_blank(out_val):
                 audit.missing_in_output.append(fld)
                 continue
-            out_val = out_fields.get(fld)
-            if not _values_equal(in_val, out_val):
+            if not _field_values_equal(fld, in_val, out_val):
                 audit.field_diffs.append(
                     {
                         "field": fld,
                         "input_value": in_val,
                         "output_value": out_val,
-                        "input_sources": data["provenance"].get(fld, []),
+                        "input_sources": audit.input_provenance.get(fld, []),
                     }
                 )
 
-        # Fields in output but never in input for this location
-        for fld, out_val in out_fields.items():
-            if fld in in_fields:
-                continue
-            if out_val in (None, ""):
-                continue
-            audit.extra_in_output.append(fld)
-
         report.locations.append(audit)
 
-    # Unmatched output rows
-    for ok, orec in output_by_key.items():
-        if ok not in used_output_keys:
-            report.unmatched_output.append(_identity_string(orec))
-            all_output_fields.update(orec.fields.keys())
+    # Unmatched input rows (input buildings with no output counterpart).
+    for ie in in_rows:
+        if ie["key"] in used_input_keys:
+            continue
+        all_input_fields.update(ie["fields"].keys())
+        report.unmatched_input.append(
+            _identity_string(ie["fields"]) or ie["key"]
+        )
 
     report.input_fields_never_in_output = sorted(all_input_fields - all_output_fields)
     report.output_fields_never_in_input = sorted(all_output_fields - all_input_fields)
+
+    # Per-location `missing_in_output` / `extra_in_output` lists are dominated
+    # by fields that simply don't exist in the other template anywhere. Those
+    # are reported once globally in the field-coverage section -- repeating
+    # them on every matched location is pure noise.
+    global_missing = set(report.input_fields_never_in_output)
+    global_extra = set(report.output_fields_never_in_input)
+    for a in report.locations:
+        if not a.matched:
+            continue
+        a.missing_in_output = [f for f in a.missing_in_output if f not in global_missing]
+        a.extra_in_output = [f for f in a.extra_in_output if f not in global_extra]
+
+    # Portfolio rollup across matched locations: one-line answer to
+    # "do the totals add up?" before drilling in.
+    rollup_fields = (
+        "tiv",
+        "building value",
+        "machinery eq",
+        "equipment value",
+        "est replacement cost",
+        "stock",
+        "bi value",
+        "square footage",
+    )
+    portfolio: dict[str, dict[str, float]] = {}
+    for a in report.locations:
+        if not a.matched:
+            continue
+        for fld in rollup_fields:
+            iv = _to_number(a.input_fields.get(fld))
+            ov = _to_number(a.output_fields.get(fld))
+            if iv is None and ov is None:
+                continue
+            bucket = portfolio.setdefault(
+                fld, {"input": 0.0, "output": 0.0, "delta": 0.0}
+            )
+            if iv is not None:
+                bucket["input"] += iv
+            if ov is not None:
+                bucket["output"] += ov
+    for fld, bucket in portfolio.items():
+        bucket["delta"] = bucket["output"] - bucket["input"]
+    report.portfolio_totals = portfolio
+
+    # Machinery+Equipment reconciliation. Input typically splits values
+    # between SOV `machinery eq` and equipment-roster `equipment value` /
+    # `est replacement cost`; output rolls them all into `machinery eq`.
+    # When the simple diff is large, see whether the combined input matches.
+    for a in report.locations:
+        if not a.matched:
+            continue
+        in_mach = _to_number(a.input_fields.get("machinery eq")) or 0.0
+        in_equip = _to_number(a.input_fields.get("equipment value")) or 0.0
+        in_erc = _to_number(a.input_fields.get("est replacement cost")) or 0.0
+        out_mach = _to_number(a.output_fields.get("machinery eq"))
+        if out_mach is None or (in_equip + in_erc) == 0:
+            continue
+        plain_gap = abs(out_mach - in_mach)
+        combined = in_mach + in_equip + in_erc
+        combined_gap = abs(out_mach - combined)
+        # Only report when the gap is real (>$10k) and the combined figure
+        # closes it to within 5%.
+        if plain_gap > 10000 and combined_gap < max(0.05 * out_mach, 10000):
+            report.reconciliation_notes.append(
+                {
+                    "location": a.identity,
+                    "field": "machinery eq",
+                    "input_machinery_eq": int(in_mach),
+                    "input_equipment_value": int(in_equip),
+                    "input_est_replacement_cost": int(in_erc),
+                    "input_combined": int(combined),
+                    "output_machinery_eq": int(out_mach),
+                    "plain_gap": int(plain_gap),
+                    "combined_gap": int(combined_gap),
+                }
+            )
 
     return report
 
@@ -230,19 +648,84 @@ def render_markdown(report: AuditReport) -> str:
     lines.append("# Submission Excel Audit Report\n")
     lines.append("## Counts\n")
     lines.append(f"- Input distinct locations: **{report.input_location_count}**")
+    lines.append(
+        f"- Input locations with a numeric TIV: **{report.input_valid_tiv_count}**"
+    )
     lines.append(f"- Output rows: **{report.output_location_count}**")
     lines.append(f"- Matched: **{report.matched_count}**")
     lines.append(f"- Unmatched input: **{len(report.unmatched_input)}**")
     lines.append(f"- Unmatched output: **{len(report.unmatched_output)}**\n")
+    if report.input_source_sheets:
+        lines.append(
+            "Per-building input source sheet(s): "
+            + ", ".join(f"`{s}`" for s in report.input_source_sheets)
+            + "\n"
+        )
 
     lines.append("## Records extracted per input sheet\n")
     for sheet, n in report.sheet_record_counts.items():
         lines.append(f"- `{sheet}`: {n}")
     lines.append("")
 
+    if report.portfolio_totals:
+        lines.append("## Portfolio totals (matched locations)\n")
+        lines.append("| Field | Input total | Output total | Delta (output − input) |")
+        lines.append("|---|---:|---:|---:|")
+        for fld in (
+            "tiv",
+            "building value",
+            "machinery eq",
+            "equipment value",
+            "est replacement cost",
+            "stock",
+            "bi value",
+            "square footage",
+        ):
+            b = report.portfolio_totals.get(fld)
+            if not b:
+                continue
+            lines.append(
+                f"| `{fld}` | {b['input']:,.0f} | {b['output']:,.0f}"
+                f" | {b['delta']:+,.0f} |"
+            )
+        lines.append("")
+
+    if report.reconciliation_notes:
+        lines.append("## Reconciliation hints\n")
+        lines.append(
+            "_Locations where input `machinery eq` alone disagrees with output,"
+            " but `machinery eq + equipment value + est replacement cost`"
+            " reconciles within 5%._\n"
+        )
+        lines.append(
+            "| Location | Input mach eq | + Equip value | + Est repl cost |"
+            " = Combined | Output mach eq | Plain gap | Combined gap |"
+        )
+        lines.append("|---|---:|---:|---:|---:|---:|---:|---:|")
+        for n in report.reconciliation_notes:
+            lines.append(
+                f"| {n['location']} | {n['input_machinery_eq']:,} |"
+                f" {n['input_equipment_value']:,} |"
+                f" {n['input_est_replacement_cost']:,} |"
+                f" {n['input_combined']:,} |"
+                f" {n['output_machinery_eq']:,} | {n['plain_gap']:,} |"
+                f" {n['combined_gap']:,} |"
+            )
+        lines.append("")
+
     if report.unmatched_input:
         lines.append("## Locations in input but missing from output\n")
         for s in report.unmatched_input:
+            lines.append(f"- {s}")
+        lines.append("")
+    if report.input_no_tiv_locations:
+        lines.append(
+            "## Input locations without a numeric TIV\n"
+            "_Groups with no Total Insured Value or fallback financial"
+            " total. Typically equipment-only rosters or non-owned"
+            " locations that don't appear on the SOV._\n"
+        )
+        for s in report.input_no_tiv_locations:
             lines.append(f"- {s}")
         lines.append("")
     if report.unmatched_output:
@@ -288,7 +771,7 @@ def render_markdown(report: AuditReport) -> str:
             lines.append("| Field | Input | Output | Input source(s) |")
             lines.append("|---|---|---|---|")
             for d in a.field_diffs:
-                srcs = ", ".join(f"{s}!{a_}" for s, a_ in d["input_sources"])
+                srcs = ", ".join(str(s) for s in d["input_sources"])
                 lines.append(
                     f"| `{d['field']}` | {d['input_value']!r} | "
                     f"{d['output_value']!r} | {srcs} |"
@@ -309,8 +792,7 @@ def render_markdown(report: AuditReport) -> str:
 
 
 def render_json(report: AuditReport) -> str:
-    # Fields kept on LocationAudit purely for the Excel renderer -- omit from
-    # the JSON output to keep the schema stable and lean.
+    # Skip rendering-only fields to keep the JSON schema lean.
     _SKIP = {"input_fields", "output_fields", "input_provenance"}
 
     def to_dict(o: Any) -> Any:
@@ -330,15 +812,10 @@ def render_json(report: AuditReport) -> str:
 
 
 def render_xlsx(report: AuditReport, path: str) -> None:
-    """Write a multi-sheet Excel workbook for visual side-by-side comparison.
+    """Write a multi-sheet workbook for side-by-side review.
 
-    Sheets:
-      - Summary: counts + sheet record counts + global field coverage.
-      - Locations: one row per location with match status and issue counts.
-      - Field Comparison: one row per (location, field) showing input value vs.
-        output value, colour-coded (red = mismatch, yellow = missing in output,
-        gray = present only in output, white = equal).
-      - Unmatched: any unmatched input or output identities.
+    Sheets: Summary, Locations, Field Comparison (colour-coded per cell),
+    Unmatched.
     """
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Font, PatternFill
@@ -348,10 +825,10 @@ def render_xlsx(report: AuditReport, path: str) -> None:
 
     header_font = Font(bold=True, color="FFFFFF")
     header_fill = PatternFill("solid", fgColor="305496")
-    fill_mismatch = PatternFill("solid", fgColor="F8CBAD")  # red-ish
-    fill_missing = PatternFill("solid", fgColor="FFE699")  # yellow
-    fill_extra = PatternFill("solid", fgColor="D9D9D9")  # gray
-    fill_equal = PatternFill("solid", fgColor="E2EFDA")  # green
+    fill_mismatch = PatternFill("solid", fgColor="F8CBAD")
+    fill_missing = PatternFill("solid", fgColor="FFE699")
+    fill_extra = PatternFill("solid", fgColor="D9D9D9")
+    fill_equal = PatternFill("solid", fgColor="E2EFDA")
     wrap = Alignment(wrap_text=True, vertical="top")
 
     def write_header(ws, headers: list[str]) -> None:
@@ -367,7 +844,6 @@ def render_xlsx(report: AuditReport, path: str) -> None:
             longest = 0
             for cell in col_cells:
                 v = "" if cell.value is None else str(cell.value)
-                # only consider first line for sizing
                 longest = max(longest, len(v.splitlines()[0]) if v else 0)
             width = min(longest + 2, (max_widths or {}).get(col, 60))
             ws.column_dimensions[get_column_letter(col)].width = max(width, 10)
@@ -497,7 +973,7 @@ def render_xlsx(report: AuditReport, path: str) -> None:
             else:
                 continue
             srcs = a.input_provenance.get(fld, [])
-            srcs_str = ", ".join(f"{s}!{anchor}" for s, anchor in srcs)
+            srcs_str = ", ".join(str(s) for s in srcs)
             ws.cell(row=row_idx, column=1, value=a.identity or a.key)
             ws.cell(row=row_idx, column=2, value=fld)
             ws.cell(row=row_idx, column=3, value=_to_cell(in_v))

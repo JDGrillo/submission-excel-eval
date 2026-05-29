@@ -12,8 +12,8 @@ pip install -r requirements.txt
 ## Layout
 
 ```
-input/    drop the messy multi-sheet workbook here   (e.g. locations-input.xlsx)
-output/   drop the flat single-sheet workbook here   (e.g. locations-output.xlsx)
+input/    drop the messy multi-sheet workbook here   (e.g. input.xlsx)
+output/   drop the flat single-sheet workbook here   (e.g. output.xlsx)
 reports/  generated audit-report.md / audit-report.json
 src/      pipeline code
 ```
@@ -34,6 +34,29 @@ python -m src.evaluate path\to\input.xlsx path\to\output.xlsx --md custom.md --j
 
 Exit code is non-zero when the audit finds any issue (suitable for CI).
 
+### Extract-only mode
+
+To skip the comparison step and just produce the per-building extraction from
+the input workbook (useful when there is no expected-output workbook yet, or
+for inspecting what the extractor sees):
+
+```pwsh
+python -m src.evaluate --extract-only
+```
+
+This writes `extracted-input.xlsx` into a fresh `reports/run-<timestamp>/`
+directory with two sheets:
+
+- **Extracted Input** — one row per location that carries a numeric TIV.
+- **No TIV** — sub-building / descriptive rows that have no monetary value
+  of their own (typically rolled up into a parent row in the output).
+
+It also prints per-sheet record counts and which sheet(s) the extractor
+picked as the per-building roster. No output workbook is required, but if a
+lone `output/*.xlsx` is present it will still be used to prime column-name
+grounding. Override the destination with `--extracted-xlsx path\to\file.xlsx`
+or the run directory with `--run-dir path\to\dir`.
+
 ## What it does
 
 1. **Generic input extractor** (`src/extractor.py`) iterates every sheet in the
@@ -52,16 +75,3 @@ Exit code is non-zero when the audit finds any issue (suitable for CI).
    - fields that appear in output but weren't found in input
    - intra-input contradictions (same field, different values across sheets)
 4. **Reports** in Markdown or JSON.
-
-## Current findings on the bundled fixture
-
-Running the pipeline on `locations-input.xlsx` → `locations-output.xlsx`
-correctly identifies 22 input locations and 22 output rows (all matched). The
-audit surfaces the real bugs in the current output:
-
-- Contact-info columns (`Primary Contact`, `Phone`, `Email`, `Notes`) are
-  positionally misaligned for many rows — the upstream process did a positional
-  join against the `Contact Information` sheet without honoring its blank
-  separator rows.
-- Eight `Flood & Earthquake Data` and `Geographic Data` fields exist in the
-  input but never made it to the output — confirm whether this is intentional.
