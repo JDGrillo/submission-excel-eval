@@ -326,6 +326,17 @@ class AuditReport:
     # that line up with the output.
     reconciliation_notes: list[dict[str, Any]] = field(default_factory=list)
 
+    # --- Distinct-location comparison (per-site, not per-row) ---
+    # Rows on each side are rolled up to a single physical site (city +
+    # normalized street address). Lets us answer "do both files describe
+    # the same number of distinct locations?" independent of how many
+    # buildings each side splits a site into.
+    input_distinct_location_count: int = 0
+    output_distinct_location_count: int = 0
+    distinct_locations_matched: int = 0
+    distinct_locations_only_in_input: list[str] = field(default_factory=list)
+    distinct_locations_only_in_output: list[str] = field(default_factory=list)
+
 
 def _group_output_records(records: list[Record]) -> dict[str, list[Record]]:
     """Group output rows by (city|street_address) when possible."""
@@ -563,6 +574,133 @@ def compare(input_wb: ExtractedWorkbook, output_records: list[Record]) -> AuditR
     report.input_fields_never_in_output = sorted(all_input_fields - all_output_fields)
     report.output_fields_never_in_input = sorted(all_output_fields - all_input_fields)
 
+    # ---------------------------------------------------------------
+    # Distinct-location comparison (per-site, not per-row).
+    # Rolls each side's rows up to a single physical site (city +
+    # normalized street address) and compares those counts directly.
+    # ---------------------------------------------------------------
+    _CITY_STATE_ZIP_RX = re.compile(
+        r"([A-Za-z][A-Za-z\.\s]*?)\s*,?\s*([A-Z]{2})\s+\d{5}(?:-\d{4})?",
+    )
+
+    def _parse_composite_address(blob: str) -> tuple[str, str]:
+        """Pull (street, city) out of a multi-line ADDRESS blob.
+
+        Handles cells where street, ``City, ST ZIP``, and an optional
+        descriptor (e.g. building use) are stacked on separate lines
+        within a single cell. Returns ('', '') on failure.
+        """
+        if not isinstance(blob, str):
+            return "", ""
+        # Split on newlines first; fall back to commas.
+        parts = [p.strip() for p in re.split(r"[\r\n]+", blob) if p.strip()]
+        if len(parts) < 2:
+            parts = [p.strip() for p in blob.split(",") if p.strip()]
+        street = parts[0] if parts else ""
+        city = ""
+        for line in parts[1:]:
+            m = _CITY_STATE_ZIP_RX.search(line)
+            if m:
+                city = m.group(1).strip().rstrip(",")
+                break
+            # 'City, ST' without a zip code.
+            m2 = re.match(r"([A-Za-z][A-Za-z\.\s]*?)\s*,\s*[A-Z]{2}\b", line)
+            if m2:
+                city = m2.group(1).strip()
+                break
+        return street, city
+
+    def _site_key_from_fields(f: dict[str, Any]) -> str | None:
+        city = _norm_value(f.get("city"))
+        raw_addr = f.get("street address") or f.get("address")
+        # If the address is a composite blob (multi-line, or contains a
+        # city/state/zip pattern) and no separate city field exists,
+        # split it so the site key lines up with cleanly-columned data.
+        if raw_addr and not city:
+            blob = str(raw_addr)
+            if "\n" in blob or _CITY_STATE_ZIP_RX.search(blob):
+                street, parsed_city = _parse_composite_address(blob)
+                if street:
+                    raw_addr = street
+                if parsed_city:
+                    city = _norm_value(parsed_city)
+        addr = _address_group_key(raw_addr)
+        name = _norm_value(f.get("location name"))
+        if city and addr:
+            return f"{city}|{addr}"
+        if city:
+            return f"{city}|"
+        if addr:
+            return f"|{addr}"
+        if name:
+            return f"name:{name}"
+        return None
+
+    # Display identity for a site key (first row's identity wins).
+    in_site_identity: dict[str, str] = {}
+    in_site_to_rows: dict[str, list[str]] = {}
+    for ie in in_rows:
+        sk = _site_key_from_fields(ie["fields"])
+        if not sk:
+            continue
+        in_site_to_rows.setdefault(sk, []).append(ie["key"])
+        in_site_identity.setdefault(
+            sk, _identity_string(ie["fields"]) or ie["key"]
+        )
+
+    out_site_identity: dict[str, str] = {}
+    out_site_to_rows: dict[str, list[str]] = {}
+    for oe in out_rows:
+        sk = _site_key_from_fields(oe["fields"])
+        if not sk:
+            continue
+        out_site_to_rows.setdefault(sk, []).append(oe["key"])
+        out_site_identity.setdefault(
+            sk, _identity_string(oe["fields"]) or oe["key"]
+        )
+
+    # An input site "matches" an output site if any row on the input
+    # side matched a row whose site key equals the output site, OR if
+    # the two sites share the same site key directly. This handles the
+    # case where row-level fuzzy matching collapses several buildings
+    # onto one output row.
+    row_to_out_site: dict[str, str] = {}
+    for sk, keys in out_site_to_rows.items():
+        for k in keys:
+            row_to_out_site[k] = sk
+
+    in_site_matched_out_sites: dict[str, set[str]] = {}
+    for in_key, (out_key, _score) in chosen_in_to_out.items():
+        ie = in_index[in_key]
+        in_sk = _site_key_from_fields(ie["fields"])
+        out_sk = row_to_out_site.get(out_key)
+        if in_sk and out_sk:
+            in_site_matched_out_sites.setdefault(in_sk, set()).add(out_sk)
+
+    matched_in_sites = set(in_site_matched_out_sites.keys())
+    matched_out_sites: set[str] = set()
+    for s in in_site_matched_out_sites.values():
+        matched_out_sites.update(s)
+    # Also count identical site keys present on both sides as matched
+    # (covers sites whose rows individually failed fuzzy matching).
+    for sk in in_site_to_rows.keys() & out_site_to_rows.keys():
+        matched_in_sites.add(sk)
+        matched_out_sites.add(sk)
+
+    report.input_distinct_location_count = len(in_site_to_rows)
+    report.output_distinct_location_count = len(out_site_to_rows)
+    # Number of input sites that resolved to at least one output site.
+    # (Output-side coverage is implied by `distinct_locations_only_in_output`.)
+    report.distinct_locations_matched = len(matched_in_sites)
+    report.distinct_locations_only_in_input = sorted(
+        in_site_identity[sk]
+        for sk in in_site_to_rows.keys() - matched_in_sites
+    )
+    report.distinct_locations_only_in_output = sorted(
+        out_site_identity[sk]
+        for sk in out_site_to_rows.keys() - matched_out_sites
+    )
+
     # Per-location `missing_in_output` / `extra_in_output` lists are dominated
     # by fields that simply don't exist in the other template anywhere. Those
     # are reported once globally in the field-coverage section -- repeating
@@ -646,15 +784,62 @@ def compare(input_wb: ExtractedWorkbook, output_records: list[Record]) -> AuditR
 def render_markdown(report: AuditReport) -> str:
     lines: list[str] = []
     lines.append("# Submission Excel Audit Report\n")
-    lines.append("## Counts\n")
-    lines.append(f"- Input distinct locations: **{report.input_location_count}**")
+
+    # Location-count comparison up front -- the headline question is
+    # "do the two files describe the same number of distinct sites?"
+    lines.append("## Distinct location count\n")
+    in_n = report.input_distinct_location_count
+    out_n = report.output_distinct_location_count
+    delta = out_n - in_n
+    if in_n == out_n and not report.distinct_locations_only_in_input \
+            and not report.distinct_locations_only_in_output:
+        verdict = "MATCH"
+    elif in_n == out_n:
+        verdict = "EQUAL COUNT, MEMBERSHIP DIFFERS"
+    else:
+        verdict = "MISMATCH"
+    lines.append(f"| | Count |")
+    lines.append(f"|---|---:|")
+    lines.append(f"| Input distinct locations  | **{in_n}** |")
+    lines.append(f"| Output distinct locations | **{out_n}** |")
+    lines.append(
+        f"| Delta (output − input)    | **{delta:+d}** |"
+    )
+    lines.append(
+        f"| Matched (sites present on both sides) | **{report.distinct_locations_matched}** |"
+    )
+    lines.append(
+        f"| Only in input  | **{len(report.distinct_locations_only_in_input)}** |"
+    )
+    lines.append(
+        f"| Only in output | **{len(report.distinct_locations_only_in_output)}** |"
+    )
+    lines.append(f"\n**Verdict: {verdict}**\n")
+
+    if report.distinct_locations_only_in_input:
+        lines.append("**Locations only in input:**\n")
+        for s in report.distinct_locations_only_in_input:
+            lines.append(f"- {s}")
+        lines.append("")
+    if report.distinct_locations_only_in_output:
+        lines.append("**Locations only in output:**\n")
+        for s in report.distinct_locations_only_in_output:
+            lines.append(f"- {s}")
+        lines.append("")
+
+    lines.append("## Row counts\n")
+    lines.append(
+        "_Per-row matching from the per-building input sheet(s) against output rows."
+        " A single distinct location may span several rows on each side._\n"
+    )
+    lines.append(f"- Input distinct locations (grouped, all sheets): **{report.input_location_count}**")
     lines.append(
         f"- Input locations with a numeric TIV: **{report.input_valid_tiv_count}**"
     )
     lines.append(f"- Output rows: **{report.output_location_count}**")
-    lines.append(f"- Matched: **{report.matched_count}**")
-    lines.append(f"- Unmatched input: **{len(report.unmatched_input)}**")
-    lines.append(f"- Unmatched output: **{len(report.unmatched_output)}**\n")
+    lines.append(f"- Matched rows: **{report.matched_count}**")
+    lines.append(f"- Unmatched input rows: **{len(report.unmatched_input)}**")
+    lines.append(f"- Unmatched output rows: **{len(report.unmatched_output)}**\n")
     if report.input_source_sheets:
         lines.append(
             "Per-building input source sheet(s): "
@@ -853,11 +1038,28 @@ def render_xlsx(report: AuditReport, path: str) -> None:
     ws.title = "Summary"
     rows = [
         ("Metric", "Value"),
-        ("Input distinct locations", report.input_location_count),
+        ("Input distinct locations (sites)", report.input_distinct_location_count),
+        ("Output distinct locations (sites)", report.output_distinct_location_count),
+        (
+            "Distinct location delta (output − input)",
+            report.output_distinct_location_count
+            - report.input_distinct_location_count,
+        ),
+        ("Distinct locations matched", report.distinct_locations_matched),
+        (
+            "Distinct locations only in input",
+            len(report.distinct_locations_only_in_input),
+        ),
+        (
+            "Distinct locations only in output",
+            len(report.distinct_locations_only_in_output),
+        ),
+        ("", ""),
+        ("Input distinct locations (grouped, all sheets)", report.input_location_count),
         ("Output rows", report.output_location_count),
-        ("Matched", report.matched_count),
-        ("Unmatched input", len(report.unmatched_input)),
-        ("Unmatched output", len(report.unmatched_output)),
+        ("Matched rows", report.matched_count),
+        ("Unmatched input rows", len(report.unmatched_input)),
+        ("Unmatched output rows", len(report.unmatched_output)),
         ("", ""),
         ("Input sheet", "Records extracted"),
     ]
