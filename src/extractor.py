@@ -193,24 +193,48 @@ def _row_is_blank_or_label(row: list[Any], c_start: int, c_end: int) -> bool:
 def _row_looks_like_header(row: list[Any], c_start: int, c_end: int) -> bool:
     """True if the slice looks like a header row.
 
-    All cells must be strings and none purely numeric. We don't aggressively
-    cap cell length: some SOVs use long descriptive questionnaire-style
-    headers. Data rows are excluded by the all-strings check (they almost
-    always interleave ints/floats/dates).
+    All cells must be strings. We don't aggressively cap cell length: some
+    SOVs use long descriptive questionnaire-style headers. Data rows are
+    excluded by the all-strings check (they almost always interleave
+    ints/floats/dates). A minority of cells may be year/year-range labels
+    like ``2026`` or ``2025-2026`` -- common as column headers on SOVs.
     """
     slice_ = row[c_start:c_end] if row else []
     populated = [v for v in slice_ if v not in (None, "")]
     if len(populated) < MIN_HEADER_COLS:
         return False
+    numeric_cells = 0
     for v in populated:
         if not isinstance(v, str):
             return False
         if len(v) > 400:  # multi-paragraph blob, not a header
             return False
-        # Reject if the whole cell is purely numeric (a value masquerading
-        # as a header). Tokens like '2026' inside a label are fine.
         stripped = v.strip().replace(".", "").replace("-", "").replace(",", "")
         if stripped.isdigit():
+            # Tolerate cells that look like a year or year-range tag
+            # (e.g. '2026', '2025-2026') -- common SOV column headers.
+            if _looks_like_year_tag(v):
+                numeric_cells += 1
+                continue
+            return False
+    # If the majority of cells are purely numeric (even year-like), this
+    # isn't a header row -- it's data masquerading as text.
+    if numeric_cells * 2 > len(populated):
+        return False
+    return True
+
+
+def _looks_like_year_tag(s: str) -> bool:
+    """True for '2026', '2025-2026', '25/26', etc."""
+    parts = re.split(r"[-/\s]+", s.strip())
+    parts = [p for p in parts if p]
+    if not parts:
+        return False
+    for p in parts:
+        if not p.isdigit():
+            return False
+        n = int(p)
+        if not ((1900 <= n <= 2100) or (0 <= n <= 99)):
             return False
     return True
 
@@ -925,6 +949,14 @@ def _norm_address(v: Any) -> str:
         return ""
     s = _UNIT_RX.sub("", s)
     s = re.sub(r"[,;]", " ", s)
+    # Dashes between non-digit characters split into spaces (e.g.
+    # 'a-b12' -> 'a b12'). Numeric ranges like '610-638' are preserved.
+    s = re.sub(r"(?<!\d)-|-(?!\d)", " ", s)
+    # Split letter-digit and digit-letter transitions inside a token
+    # (e.g. 'ab12' -> 'ab 12'); ordinal suffixes like '55th' are left alone
+    # because short trailing letter runs aren't split off.
+    s = re.sub(r"([a-z])(\d)", r"\1 \2", s)
+    s = re.sub(r"(\d)([a-z]{3,})", r"\1 \2", s)
     s = re.sub(r"\s+", " ", s).strip()
     tokens = s.split()
     norm_tokens = [_STREET_SUFFIX.get(t, t.rstrip(".")) for t in tokens]
